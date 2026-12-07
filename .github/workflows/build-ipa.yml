@@ -1,0 +1,156 @@
+name: Build J.A.R.V.I.S. IPA
+
+on:
+  push:
+    branches: [main, 'claude/**']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LLAMA_TAG: b13044
+  RELEASE_TAG: v0.1.0-genesis
+  IPA_NAME: JARVIS_AI_GENESIS_V0.1.0.ipa
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          mkdir -p logs
+          xcodebuild -version | tee logs/toolchain.txt
+          swift --version | tee -a logs/toolchain.txt
+
+      - name: JarvisKit unit tests
+        id: tests
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd JarvisKit
+          swift test 2>&1 | tee ../logs/unit-tests.log
+
+      - name: Fetch llama.cpp XCFramework (${{ env.LLAMA_TAG }})
+        run: ./scripts/fetch_llama.sh 2>&1 | tee logs/llama.log
+
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen >/dev/null
+          xcodegen generate
+
+      - name: Build app (iphoneos, unsigned)
+        id: build
+        run: |
+          set +e
+          xcodebuild -project JARVIS.xcodeproj -scheme JARVIS -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build > logs/xcodebuild.log 2>&1
+          STATUS=$?
+          grep -E "error:|BUILD (SUCCEEDED|FAILED)" logs/xcodebuild.log | sort -u | head -150
+          exit $STATUS
+
+      - name: Package & verify IPA
+        run: |
+          set -euo pipefail
+          APP="build/Build/Products/Release-iphoneos/JARVIS.app"
+          test -d "$APP"
+          mkdir -p dist/Payload
+          cp -R "$APP" dist/Payload/
+          (cd dist && zip -qry "$IPA_NAME" Payload)
+          echo "== Verification ==" | tee logs/verify.txt
+          lipo -info "$APP/JARVIS" | tee -a logs/verify.txt
+          test -d "$APP/Frameworks/llama.framework" && echo "llama.framework embedded" | tee -a logs/verify.txt
+          otool -L "$APP/JARVIS" | grep -i llama | tee -a logs/verify.txt
+          plutil -p "$APP/Info.plist" | grep -E "CFBundleIdentifier|CFBundleShortVersionString|MinimumOSVersion" | tee -a logs/verify.txt
+          unzip -l "dist/$IPA_NAME" | tail -1 | tee -a logs/verify.txt
+          ls -la dist/ | tee -a logs/verify.txt
+          shasum -a 256 "dist/$IPA_NAME" | tee -a logs/verify.txt
+
+      - name: Assemble deliverables
+        run: |
+          set -euo pipefail
+          git archive --format=zip --prefix=JARVIS-AI/ -o dist/JARVIS_AI_GENESIS_SOURCE.zip HEAD
+          cp docs/JARVIS_AI_INSTALLATION_GUIDE.md docs/JARVIS_AI_CAPABILITY_MATRIX.md dist/
+          {
+            cat docs/JARVIS_AI_BUILD_REPORT.md
+            echo
+            echo "## Automated build record"
+            echo
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "- Built: $(date -u '+%Y-%m-%d %H:%M UTC') on ${RUNNER_OS} ($(sw_vers -productVersion))"
+            echo
+            echo '```'
+            cat logs/toolchain.txt
+            echo "llama.cpp tag: $(cat Vendor/LLAMA_TAG)"
+            echo
+            grep -E "Executed|passed|failed" logs/unit-tests.log | tail -5 || true
+            echo
+            cat logs/verify.txt
+            echo '```'
+          } > dist/JARVIS_AI_BUILD_REPORT.md
+
+      - name: Publish release
+        if: steps.tests.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release delete "$RELEASE_TAG" --cleanup-tag -y 2>/dev/null || true
+          gh release delete ci-log --cleanup-tag -y 2>/dev/null || true
+          SHA=$(shasum -a 256 "dist/$IPA_NAME" | cut -d' ' -f1)
+          cat > notes.md <<NOTES
+          **J.A.R.V.I.S. AI — GENESIS v0.1.0** (unsigned IPA for re-signing with Signulous)
+
+          - Download \`$IPA_NAME\`, upload it in Signulous, sign and install.
+          - First launch: System → Models → download *Llama 3.2 3B Instruct* (or import any GGUF).
+          - SHA-256: \`$SHA\`
+          - Built from commit ${GITHUB_SHA} by GitHub Actions (macOS, Xcode). See JARVIS_AI_BUILD_REPORT.md.
+          NOTES
+          gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" --title "J.A.R.V.I.S. AI — GENESIS v0.1.0" --notes-file notes.md \
+            "dist/$IPA_NAME" dist/JARVIS_AI_GENESIS_SOURCE.zip dist/JARVIS_AI_INSTALLATION_GUIDE.md \
+            dist/JARVIS_AI_BUILD_REPORT.md dist/JARVIS_AI_CAPABILITY_MATRIX.md
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-build
+          path: |
+            dist/*
+            logs/*
+          if-no-files-found: ignore
+
+      - name: Publish failure diagnostics
+        if: failure() || steps.tests.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "Build failed for commit ${GITHUB_SHA}"
+            echo
+            echo '```'
+            for f in logs/unit-tests.log logs/xcodebuild.log logs/llama.log; do
+              [ -f "$f" ] || continue
+              echo "=== $f ==="
+              grep -E "error:|error -|: error|failed|Failed|FAILED|fatal" "$f" | grep -v "^warning" | sort -u | head -120
+            done
+            echo
+            echo "=== tail xcodebuild ==="
+            tail -40 logs/xcodebuild.log 2>/dev/null || true
+            echo "=== tail tests ==="
+            tail -40 logs/unit-tests.log 2>/dev/null || true
+            echo '```'
+          } > failure.md
+          head -c 120000 failure.md > failure_trim.md
+          gh release delete ci-log --cleanup-tag -y 2>/dev/null || true
+          gh release create ci-log --prerelease --target "$GITHUB_SHA" --title "CI diagnostics (build failed)" --notes-file failure_trim.md logs/* || true

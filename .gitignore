@@ -1,0 +1,10 @@
+.DS_Store
+/Vendor/
+/build/
+/dist/
+*.xcodeproj/
+JarvisKit/.build/
+JarvisKit/.swiftpm/
+xcuserdata/
+DerivedData/
+*.ipa
