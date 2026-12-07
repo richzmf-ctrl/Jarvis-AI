@@ -10,13 +10,18 @@ public enum RK4 {
         var t = t0
         var out: [(t: Double, y: [Double])] = [(t: t, y: y)]
         out.reserveCapacity(n + 1)
-        func add(_ a: [Double], _ b: [Double], _ s: Double) -> [Double] { zip(a, b).map { $0 + s * $1 } }
+        func add(_ a: [Double], _ b: [Double], _ s: Double) -> [Double] { zip(a, b).map { (x: Double, d: Double) -> Double in x + s * d } }
         for _ in 0..<n {
             let k1 = f(y, t)
             let k2 = f(add(y, k1, h / 2), t + h / 2)
             let k3 = f(add(y, k2, h / 2), t + h / 2)
             let k4 = f(add(y, k3, h), t + h)
-            y = (0..<y.count).map { y[$0] + h / 6 * (k1[$0] + 2 * k2[$0] + 2 * k3[$0] + k4[$0]) }
+            var next = y
+            for j in 0..<y.count {
+                let slope: Double = k1[j] + 2.0 * k2[j] + 2.0 * k3[j] + k4[j]
+                next[j] = y[j] + (h / 6.0) * slope
+            }
+            y = next
             t += h
             out.append((t: t, y: y))
         }

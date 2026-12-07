@@ -38,6 +38,12 @@ jobs:
           cd JarvisKit
           swift test 2>&1 | tee ../logs/unit-tests.log
 
+      - name: Cache llama.cpp XCFramework
+        uses: actions/cache@v4
+        with:
+          path: Vendor
+          key: llama-xcframework-${{ env.LLAMA_TAG }}-v1
+
       - name: Fetch llama.cpp XCFramework (${{ env.LLAMA_TAG }})
         run: ./scripts/fetch_llama.sh 2>&1 | tee logs/llama.log
 
@@ -142,13 +148,13 @@ jobs:
             for f in logs/unit-tests.log logs/xcodebuild.log logs/llama.log; do
               [ -f "$f" ] || continue
               echo "=== $f ==="
-              grep -E "error:|error -|: error|failed|Failed|FAILED|fatal" "$f" | grep -v "^warning" | sort -u | head -120
+              grep -E "error:|error -|: error|failed|Failed|FAILED|fatal" "$f" | grep -v "^warning" | cut -c1-400 | sort -u | head -150
             done
             echo
             echo "=== tail xcodebuild ==="
-            tail -40 logs/xcodebuild.log 2>/dev/null || true
+            tail -60 logs/xcodebuild.log 2>/dev/null | cut -c1-300 || true
             echo "=== tail tests ==="
-            tail -40 logs/unit-tests.log 2>/dev/null || true
+            tail -40 logs/unit-tests.log 2>/dev/null | cut -c1-300 || true
             echo '```'
           } > failure.md
           head -c 120000 failure.md > failure_trim.md
